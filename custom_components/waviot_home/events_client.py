@@ -1,17 +1,10 @@
-"""Клиент мгновенных событий: прямое подключение к гостевому AMQP WAVIoT.
+"""Клиент мгновенных событий: WebSocket к сервису messenger WAVIoT.
 
-ВРЕМЕННОЕ РЕШЕНИЕ (так решило руководство, осознанно). Подключаемся под общей
-гостевой учёткой `api_guest`/`waviot` (та же, что в публичной статье KB WAVIoT
-№87 "AMQP API"), создаём гостевую очередь командой `create_queue` на свой
-`api_key` и слушаем её напрямую — без отдельного сервиса-посредника (`events-gw`,
-см. его репозиторий, пока не используется).
-
-ВАЖНО: `api_key` в `create_queue` сервер (`serversoft`) не сверяет с личностью
-вызывающего — изоляция по пользователю на этом пути не гарантирована протоколом,
-только тем, что мы сами просим именно свой `api_key`. Если это когда-то станет
-проблемой — нужно либо дождаться, пока платформа включит проверку на своей
-стороне, либо перейти на выдачу персональных очередей по JWT (план обсуждался,
-отложен).
+Первым сообщением шлём свой WAVIOT_JWT, в ответ приходит "Authorized to <unix_exp>".
+Дальше сервер сам определяет по токену аккаунты пользователя и присылает только то, что
+нужно интеграции (протечка, реле, зарядка), готовыми JSON-кадрами. Свежий токен
+отправляем в том же соединении до истечения старого, переподключаться ради этого
+не нужно.
 
 Без кэша и без ACK: пока соединения не было, события просто не приходят —
 обычный поллинг координаторов (see coordinator.py) остаётся источником истины,
@@ -24,10 +17,10 @@ import base64
 import contextlib
 import json
 import logging
-import uuid
+import time
 from typing import Any
 
-import aio_pika
+import aiohttp
 
 from .account import WaviotAccount
 from .const import (
@@ -37,55 +30,30 @@ from .const import (
 )
 from .coordinator import WaviotChargingCoordinator, WaviotLeakCoordinator, WaviotMainCoordinator
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER = logging.getLogger(__name__)
 
 RECONNECT_DELAY_MIN = 5  # секунд между попытками переподключения
-RECONNECT_DELAY_MAX = 300  # потолок бэкоффа — не долбить брокер время простоя
+RECONNECT_DELAY_MAX = 300  # потолок бэкоффа — не долбить сервер время простоя
 _WARN_AFTER_CONSECUTIVE_FAILURES = 5  # после стольких подряд — поднять до warning
 
-# Гостевая учётка брокера WAVIoT — те же данные, что в публичной статье KB №87
-# "AMQP API" (api_guest/waviot). Это официально документированный публичный
-# доступ, не внутренний секрет.
-_RABBIT_GUEST_URL = "amqp://api_guest:waviot@waviot.dom-ik.ru:5672/%2Fapi"
-_RABBIT_EXCHANGE = "strij.api"
-_RABBIT_CMD_ROUTING_KEY = "cmd.in.serversoft"
-_QUEUE_EXPIRES_SECONDS = 3600
-_QUEUE_DECLARE_ATTEMPTS = 10
-_QUEUE_DECLARE_RETRY_DELAY = 0.5
-# Явный heartbeat вместо дефолта библиотеки — это настройка только нашей стороны
-# (стандартное согласование AMQP: действует min(наше, предложенное брокером)), пустые
-# heartbeat-кадры идут независимо от того, шлют ли приборы реальные данные. Основной
-# способ понять, что соединение умерло: пропущенные heartbeat сами уронят соединение
-# исключением, которое мы уже ловим.
-_HEARTBEAT_SECONDS = 30
-# Таймаут на всё подключение целиком (TCP+handshake+create_queue+declare) — без него
-# зависший connect() вешает весь _run() намертво, в обход любого бэкоффа.
+_EVENTS_WS_URL = "wss://waviot-home.ru/ws/ha"
+_AUTHORIZED_PREFIX = "Authorized to "
+_UNAUTHORIZED = "Unauthorized"
+
+# ping/pong на уровне WebSocket: aiohttp сам закрывает соединение, если pong не пришёл,
+# независимо от того, шлют ли приборы реальные данные (у разных приборов интервал между
+# событиями сильно разный — от секунд до часа, по молчанию судить о обрыве нельзя).
+_WS_HEARTBEAT_SECONDS = 30
+# Таймаут на подключение и авторизацию целиком: без него зависшее соединение
+# вешает весь _run() намертво, в обход любого бэкоффа.
 _CONNECT_TIMEOUT_SECONDS = 30
-# Подстраховка на случай, если heartbeat сам почему-то не заметит обрыв (как в инциденте,
-# из-за которого это всё появилось). Порог НЕ калибруется по самому болтливому прибору:
-# у разных приборов интервал между реальными событиями сильно разный (Wallhub — секунды,
-# зарядка — около часа между пакетами), поэтому порог взят с большим запасом над любым
-# ожидаемым межсобытийным интервалом, чтобы не дёргать переподключение на ровном месте.
-_IDLE_RECONNECT_SECONDS = 7200
-
-# Коды из журнала событий Фобоса (0.0.96.3.10.255_2 / журнал type=2).
-_PHOBOS_EVENT_RELAY_OFF = 518
-_PHOBOS_EVENT_RELAY_ON = 519
-
-# timer0_action — код действия (1=выкл, 2=вкл), а не булево состояние. Важно не
-# путать с "любое ненулевое = включено": 1 (выкл) тоже ненулевое.
-_PHOBOS_TIMER0_OFF = 1
-_PHOBOS_TIMER0_ON = 2
-
-# Коды протечки Ладоги по умолчанию; при несовпадении — запасной разбор по Message.
-_LADOGA_LEAK_CODE = 1
-_LADOGA_DRY_CODE = 0
-
-_OBIS_PHOBOS_RELAY_STATE = "0_0_96_3_10_255_2"
-_OBIS_PHOBOS_TIMER0 = "timer0_action"
-_OBIS_CHARGER_STATE = "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_state"
-_OBIS_CHARGER_RELAY = "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_relay"
+# За сколько до истечения токена отправлять свежий; не чаще, чем раз в столько секунд.
+_REAUTH_MARGIN_SECONDS = 60
+_MIN_REAUTH_INTERVAL_SECONDS = 30
+# Если у имеющегося токена осталось меньше — обновляем его перед отправкой.
+_MIN_TOKEN_LIFETIME_SECONDS = 90
 
 # OBIS -> ключ в статусе координатора зарядки (см. parser.py parse_device_status).
 # Точное совпадение — "max_power_limit" содержит подстроку "max_power".
@@ -96,164 +64,49 @@ _CHARGER_POWER_FIELD_BY_OBIS: dict[str, str] = {
     "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_count_power": "meter",
 }
 
-
-def _mask_queue_name(queue_name: str) -> str:
-    """Прячет api_key из имени гостевой очереди ("guest.<api_key>.<suffix>") перед
-    логированием — секрет аккаунта не должен попадать в лог целиком."""
-    parts = queue_name.split(".")
-    if len(parts) >= 3 and parts[0] == "guest":
-        return f"guest.***{parts[1][-4:]}.{parts[2]}"
-    return queue_name
+_CLOSED_TYPES = (
+    aiohttp.WSMsgType.CLOSE,
+    aiohttp.WSMsgType.CLOSING,
+    aiohttp.WSMsgType.CLOSED,
+    aiohttp.WSMsgType.ERROR,
+)
 
 
-def _mask_routing_key(routing_key: str) -> str:
-    """Вырезает первый сегмент routing key (api_key) перед логированием."""
-    i = routing_key.find(".")
-    return routing_key[i:] if i >= 0 else routing_key
+class _Unauthorized(Exception):
+    """Сервер не принял токен."""
 
 
-def _hw_type_from_routing_key(routing_key: str) -> str:
-    """Достаёт сегмент сразу после "ul_eav": "<api_key>.<n>.ul_eav.<hw_type>..."."""
-    parts = routing_key.split(".")
-    for i, part in enumerate(parts):
-        if part == "ul_eav" and i + 1 < len(parts):
-            return parts[i + 1]
-    _LOGGER.debug("rabbit: в routing key нет сегмента ul_eav: ...%s", _mask_routing_key(routing_key))
-    return ""
-
-
-def _eav_value_as_float(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _resolve_leak(code: Any, message: Any) -> bool | None:
-    if code == _LADOGA_LEAK_CODE:
-        return True
-    if code == _LADOGA_DRY_CODE:
-        return False
-    if message == "leakage_detected":
-        return True
-    if message == "leakage_fixed":
-        return False
-    return None
-
-
-def _resolve_phobos_relay_event(code: Any) -> bool | None:
-    if code == _PHOBOS_EVENT_RELAY_OFF:
-        return False
-    if code == _PHOBOS_EVENT_RELAY_ON:
-        return True
-    return None
-
-
-def _parse_event_body(hw_type: str, raw: dict[str, Any]) -> dict[str, Any] | None:
-    """Тело ASB_EVENT (журнал событий: протечка, реле Фобоса)."""
-    modem_id = raw.get("modem_id")
-    if modem_id is None:
-        return None
-    code = raw.get("event_code")
-    hw = hw_type.lower()
-
-    if "ladoga" in hw:
-        leak = _resolve_leak(code, raw.get("message"))
-        if leak is None:
-            return None
-        return {"kind": "leak", "modem_id": str(modem_id), "bool": leak}
-
-    if "phobos" in hw:
-        on = _resolve_phobos_relay_event(code)
-        if on is None:
-            return None
-        return {"kind": "relay", "modem_id": str(modem_id), "bool": on}
-
-    return None
-
-
-def _parse_eav_body(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """Тело ASB_EAV (сырые показания по OBIS: реле, зарядка)."""
-    modem_id = raw.get("modem_id")
-    if modem_id is None:
-        return None
-    obis = raw.get("obis_code") or ""
-    value = raw.get("value")
-    modem_id = str(modem_id)
-
-    if obis == _OBIS_PHOBOS_RELAY_STATE:
-        return {"kind": "relay", "modem_id": modem_id, "bool": _eav_value_as_float(value) != 0}
-
-    if obis == _OBIS_PHOBOS_TIMER0:
-        action = int(_eav_value_as_float(value))
-        if action == _PHOBOS_TIMER0_OFF:
-            return {"kind": "relay", "modem_id": modem_id, "bool": False}
-        if action == _PHOBOS_TIMER0_ON:
-            return {"kind": "relay", "modem_id": modem_id, "bool": True}
-        return None
-
-    if obis == _OBIS_CHARGER_STATE:
-        return {"kind": "charger_state", "modem_id": modem_id, "value": value}
-
-    if obis in _CHARGER_POWER_FIELD_BY_OBIS:
-        return {"kind": "charger_power", "modem_id": modem_id, "obis_code": obis, "value": value}
-
-    if obis == _OBIS_CHARGER_RELAY:
-        return {"kind": "charger_relay", "modem_id": modem_id, "bool": _eav_value_as_float(value) != 0}
-
-    return None
-
-
-def parse_delivery(routing_key: str, body: bytes) -> dict[str, Any] | None:
-    """Разбирает одно сырое сообщение с exchange strij.api в нормализованное событие.
-
-    None — сообщение не распознано (неизвестный формат тела или устройство/код);
-    это не ошибка, такие молча пропускаются.
-    """
-    # Bind теперь "<api_key>.#" (ловит вообще всё для ключа) — большая часть трафика
-    # (ul_app/ul_roll/dl_queued/dl_inprocess/dl_success и т.п.) нам не нужна вообще.
-    # Дешёвая проверка по routing key до JSON.loads, чтобы не парсить тело зря.
-    if "ul_eav" not in routing_key and ".event." not in routing_key:
-        return None
-    try:
-        raw = json.loads(body)
-    except ValueError:
-        return None
-    if not isinstance(raw, dict):
-        return None
-
-    if "event_code" in raw:
-        return _parse_event_body(_hw_type_from_routing_key(routing_key), raw)
-    if "obis_code" in raw:
-        return _parse_eav_body(raw)
-    return None
-
-
-def api_key_from_jwt(jwt: str) -> str | None:
-    """Достаёт свой же api_key из уже имеющегося у аккаунта JWT (claim apiKeys).
-
-    Подпись не проверяем — токен уже наш собственный, действующий (им только что
-    успешно пользовался account для обычных запросов к облаку).
-    """
+def _jwt_expires_at(jwt: str) -> float | None:
+    """Время истечения токена (unix) из claim exp. Подпись не проверяем: токен наш
+    собственный, им уже пользуется account для обычных запросов к облаку."""
     parts = jwt.split(".")
     if len(parts) != 3:
         return None
-    payload = parts[1]
+    payload = parts[1].translate(str.maketrans("+/", "-_"))
     payload += "=" * (-len(payload) % 4)
-    payload = payload.translate(str.maketrans("+/", "-_"))
     try:
-        decoded = base64.urlsafe_b64decode(payload)
-        claims = json.loads(decoded)
-    except (ValueError, UnicodeDecodeError):
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return float(claims["exp"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
         return None
-    keys = claims.get("apiKeys")
-    if not keys:
-        return None
-    return keys[0]
+
+
+def _parse_expiry(text: str) -> float:
+    try:
+        return float(text[len(_AUTHORIZED_PREFIX):])
+    except ValueError:
+        return time.time() + 300
+
+
+async def _receive_text(ws: aiohttp.ClientWebSocketResponse) -> str:
+    msg = await ws.receive()
+    if msg.type == aiohttp.WSMsgType.TEXT:
+        return msg.data
+    raise ConnectionError(f"соединение закрыто сервером: {msg.type}")
 
 
 class WaviotEventsClient:
-    """Держит соединение к гостевому AMQP-брокеру и обновляет координаторы на лету."""
+    """Держит WebSocket к messenger и обновляет координаторы на лету."""
 
     def __init__(
         self,
@@ -270,8 +123,10 @@ class WaviotEventsClient:
         self._charging_coordinator = charging_coordinator
         self._task: asyncio.Task | None = None
         self._stopped = False
-        self._connection: aio_pika.abc.AbstractConnection | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._consecutive_failures = 0
+        # сервер не принял токен: при следующем подключении берём свежий, а не текущий
+        self._refresh_next = False
 
     def async_start(self) -> None:
         self._stopped = False
@@ -284,8 +139,8 @@ class WaviotEventsClient:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        if self._connection is not None and not self._connection.is_closed:
-            await self._connection.close()
+        if self._ws is not None and not self._ws.closed:
+            await self._ws.close()
 
     async def _run(self) -> None:
         while not self._stopped:
@@ -294,7 +149,7 @@ class WaviotEventsClient:
                 return
 
             if connected:
-                # Соединение было установлено и разорвалось уже после (сеть/брокер) —
+                # Соединение было установлено и разорвалось уже после (сеть/сервер) —
                 # не штраф за постоянную проблему, сбрасываем бэкофф.
                 self._consecutive_failures = 0
             else:
@@ -306,135 +161,115 @@ class WaviotEventsClient:
             )
             if self._consecutive_failures == _WARN_AFTER_CONSECUTIVE_FAILURES:
                 _LOGGER.warning(
-                    "rabbit: не удаётся подключиться уже %d попыток подряд — "
+                    "events: не удаётся подключиться уже %d попыток подряд — "
                     "мгновенные события недоступны, работает только обычный опрос",
                     self._consecutive_failures,
                 )
             await asyncio.sleep(delay)
 
     async def _connect_once(self) -> bool:
-        """Возвращает True, если соединение было успешно установлено (хотя бы подключились
-        и завели очередь) — используется в _run, чтобы отличить "не смогли подключиться
-        вообще" (авторастущий бэкофф) от "подключились, потом порвалось" (бэкофф сбрасывается)."""
-        api_key = api_key_from_jwt(self._account.jwt)
-        if not api_key:
-            _LOGGER.warning("rabbit: не удалось получить api_key из токена")
-            return False
-
+        """Возвращает True, если соединение было успешно установлено и токен принят —
+        используется в _run, чтобы отличить "не смогли подключиться вообще" (растущий
+        бэкофф) от "подключились, потом порвалось" (бэкофф сбрасывается)."""
         connected = False
-        connection: aio_pika.abc.AbstractConnection | None = None
-        phase = "connect"  # разделяет таймаут "не смогли подключиться" от "заслушались"
+        ws: aiohttp.ClientWebSocketResponse | None = None
+        phase = "connect"
         try:
-            connection = await asyncio.wait_for(
-                aio_pika.connect(_RABBIT_GUEST_URL, heartbeat=_HEARTBEAT_SECONDS),
+            session = async_get_clientsession(self._hass)
+            ws = await asyncio.wait_for(
+                session.ws_connect(_EVENTS_WS_URL, heartbeat=_WS_HEARTBEAT_SECONDS),
                 timeout=_CONNECT_TIMEOUT_SECONDS,
             )
-            self._connection = connection
-            queue_suffix = uuid.uuid4().hex[:12]
-            await asyncio.wait_for(
-                self._send_create_queue(connection, api_key, queue_suffix),
-                timeout=_CONNECT_TIMEOUT_SECONDS,
+            self._ws = ws
+            expires_at = await asyncio.wait_for(
+                self._authorize(ws), timeout=_CONNECT_TIMEOUT_SECONDS
             )
 
-            queue_name = f"guest.{api_key}.{queue_suffix}"
-            channel, queue = await asyncio.wait_for(
-                self._declare_queue_with_retry(connection, queue_name),
-                timeout=_CONNECT_TIMEOUT_SECONDS,
-            )
-            if queue is None:
-                _LOGGER.debug("rabbit: гостевая очередь %s не появилась", _mask_queue_name(queue_name))
-                return False
-            await channel.set_qos(prefetch_count=20)
-
-            _LOGGER.debug("rabbit: подключён, слушаю %s", _mask_queue_name(queue_name))
+            _LOGGER.debug("events: подключён")
             connected = True
             phase = "listen"
-            async with queue.iterator() as messages:
-                while True:
-                    message = await asyncio.wait_for(
-                        anext(messages), timeout=_IDLE_RECONNECT_SECONDS
-                    )
-                    async with message.process():
-                        self._handle_delivery(message.routing_key, message.body)
+            await self._listen(ws, expires_at)
         except asyncio.CancelledError:
             raise
         except TimeoutError:
-            if phase == "listen":
-                _LOGGER.debug(
-                    "rabbit: нет сообщений %d сек — похоже, соединение зависло, переподключаюсь",
-                    _IDLE_RECONNECT_SECONDS,
-                )
-            else:
-                _LOGGER.debug(
-                    "rabbit: подключение не завершилось за %d сек, переподключаюсь",
-                    _CONNECT_TIMEOUT_SECONDS,
-                )
+            _LOGGER.debug(
+                "events: %s не завершилось за %d сек, переподключаюсь",
+                "подключение" if phase == "connect" else "ожидание",
+                _CONNECT_TIMEOUT_SECONDS,
+            )
+            return connected
+        except _Unauthorized:
+            _LOGGER.debug("events: сервер не принял токен, переподключаюсь со свежим")
             return connected
         except Exception as err:  # noqa: BLE001 — обрыв сети не должен ронять интеграцию
-            _LOGGER.debug("rabbit: соединение прервано: %s", err)
+            _LOGGER.debug("events: соединение прервано: %s", err)
             return connected
         finally:
-            if connection is not None and not connection.is_closed:
-                await connection.close()
+            if ws is not None and not ws.closed:
+                await ws.close()
         return connected
 
-    @staticmethod
-    async def _send_create_queue(
-        connection: aio_pika.abc.AbstractConnection, api_key: str, queue_suffix: str
-    ) -> None:
-        channel = await connection.channel()
-        try:
-            exchange = await channel.declare_exchange(
-                _RABBIT_EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True
+    async def _authorize(self, ws: aiohttp.ClientWebSocketResponse) -> float:
+        """Шлёт токен и возвращает время его истечения, которое объявил сервер."""
+        jwt = self._account.jwt
+        expires_at = _jwt_expires_at(jwt)
+        if (
+            self._refresh_next
+            or expires_at is None
+            or expires_at - time.time() < _MIN_TOKEN_LIFETIME_SECONDS
+        ):
+            jwt = await self._account.async_refresh()
+            self._refresh_next = False
+
+        await ws.send_str(jwt)
+        reply = await _receive_text(ws)
+        if reply.startswith(_AUTHORIZED_PREFIX):
+            return _parse_expiry(reply)
+        # после Unauthorized сервер закрывает соединение, повторить на нём нельзя
+        self._refresh_next = True
+        raise _Unauthorized(reply)
+
+    async def _listen(self, ws: aiohttp.ClientWebSocketResponse, expires_at: float) -> None:
+        while True:
+            timeout = max(
+                expires_at - time.time() - _REAUTH_MARGIN_SECONDS, _MIN_REAUTH_INTERVAL_SECONDS
             )
-            body = json.dumps(
-                {
-                    "msg_type": "create_queue",
-                    # Не завязываемся на внутреннюю форму routing key после api_key: она
-                    # уже менялась незаметно (у Ладоги/Фобоса второй сегмент "0", у
-                    # зарядки — "4") и может измениться снова для нового типа устройства.
-                    # "#" — всё для нашего api_key; ненужное (ul_app/ul_roll/dl_*) отсеивается
-                    # дёшево в parse_delivery до разбора JSON, без потери по bind на брокере.
-                    "bind": "#",
-                    "api_key": api_key,
-                    "max_length": 1000,
-                    "expires": _QUEUE_EXPIRES_SECONDS,
-                    "name": queue_suffix,
-                }
-            ).encode()
-            await exchange.publish(aio_pika.Message(body=body), routing_key=_RABBIT_CMD_ROUTING_KEY)
-        finally:
-            await channel.close()
-
-    @staticmethod
-    async def _declare_queue_with_retry(
-        connection: aio_pika.abc.AbstractConnection, queue_name: str
-    ) -> tuple[aio_pika.abc.AbstractChannel | None, aio_pika.abc.AbstractQueue | None]:
-        """create_queue исполняется сервером не мгновенно — ждём, пока очередь появится.
-
-        Каждая попытка на новом Channel: неудачный passive-declare закрывает канал
-        по правилам AMQP, повторно использовать его нельзя.
-        """
-        for _ in range(_QUEUE_DECLARE_ATTEMPTS):
-            channel = await connection.channel()
             try:
-                queue = await channel.declare_queue(
-                    queue_name, durable=True, auto_delete=True, passive=True
-                )
-                return channel, queue
-            except Exception as err:  # noqa: BLE001 — любая ошибка declare = попробовать ещё раз
-                _LOGGER.debug("rabbit: очередь %s ещё не готова: %s", _mask_queue_name(queue_name), err)
-                await asyncio.sleep(_QUEUE_DECLARE_RETRY_DELAY)
-        return None, None
+                msg = await ws.receive(timeout=timeout)
+            except TimeoutError:
+                expires_at = await self._reauthorize(ws)
+                continue
 
-    def _handle_delivery(self, routing_key: str, body: bytes) -> None:
-        payload = parse_delivery(routing_key, body)
-        if payload is None:
-            _LOGGER.debug(
-                "rabbit: не распознано rk=...%s body=%s", _mask_routing_key(routing_key), body
-            )
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                if msg.data.startswith(_AUTHORIZED_PREFIX):
+                    expires_at = _parse_expiry(msg.data)
+                elif msg.data == _UNAUTHORIZED:
+                    self._refresh_next = True
+                    return
+                else:
+                    self._handle_frame(msg.data)
+            elif msg.type in _CLOSED_TYPES:
+                return
+
+    async def _reauthorize(self, ws: aiohttp.ClientWebSocketResponse) -> float:
+        """Шлёт свежий токен в том же соединении, пока старый не истёк."""
+        jwt = self._account.jwt
+        expires_at = _jwt_expires_at(jwt)
+        if expires_at is None or expires_at - time.time() < _MIN_TOKEN_LIFETIME_SECONDS:
+            jwt = await self._account.async_refresh()
+            expires_at = _jwt_expires_at(jwt)
+        await ws.send_str(jwt)
+        return expires_at if expires_at is not None else time.time() + 300
+
+    def _handle_frame(self, text: str) -> None:
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            _LOGGER.debug("events: кадр не JSON")
             return
-        _LOGGER.debug("rabbit: разобрано rk=...%s -> %s", _mask_routing_key(routing_key), payload)
+        if not isinstance(payload, dict):
+            return
+        _LOGGER.debug("events: получено %s", payload)
         self._handle_event(payload)
 
     def _handle_event(self, payload: dict[str, Any]) -> None:
@@ -445,7 +280,7 @@ class WaviotEventsClient:
 
         apply = self._APPLY_BY_KIND.get(kind)
         if apply is None:
-            _LOGGER.debug("rabbit: неизвестный kind=%s payload=%s", kind, payload)
+            _LOGGER.debug("events: неизвестный kind=%s payload=%s", kind, payload)
             return
         apply(self, modem_id, payload)
 

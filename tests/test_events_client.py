@@ -1,210 +1,203 @@
-"""Тесты разбора событий гостевого AMQP — без реального брокера, только чистая логика.
+"""Тесты клиента мгновенных событий: протокол WebSocket и применение кадров к координаторам."""
+from __future__ import annotations
 
-Тела и routing key — те же, что реально приходили при живой проверке через events-gw
-(см. events-gw/HANDOFF.md), чтобы не разойтись с уже проверенным форматом.
-"""
 import base64
 import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
+import pytest
+
+from custom_components.waviot_home.const import EVSE_STATE_CHARGING
 from custom_components.waviot_home.events_client import (
-    _mask_queue_name,
-    api_key_from_jwt,
-    parse_delivery,
+    WaviotEventsClient,
+    _jwt_expires_at,
+    _Unauthorized,
 )
 
+TEXT = aiohttp.WSMsgType.TEXT
+CLOSED = aiohttp.WSMsgType.CLOSED
 
-def _fake_jwt(api_keys: list[str] | None) -> str:
-    def enc(v: dict) -> str:
-        return base64.urlsafe_b64encode(json.dumps(v).encode()).rstrip(b"=").decode()
 
-    header = enc({"alg": "none"})
-    payload = {"userId": "u1"}
-    if api_keys is not None:
-        payload["apiKeys"] = api_keys
-    return f"{header}.{enc(payload)}.sig"
+def make_jwt(exp: float) -> str:
+    # облако WAVIoT отдаёт payload в стандартном base64 (с "+", "/", "="), не url-safe
+    payload = base64.b64encode(json.dumps({"exp": exp, "name": "тест~~??"}).encode()).decode()
+    return f"h.{payload}.s"
 
 
-def test_api_key_from_jwt_reads_first_key():
-    jwt = _fake_jwt(["ak-1", "ak-2"])
-    assert api_key_from_jwt(jwt) == "ak-1"
+def text(data: str) -> SimpleNamespace:
+    return SimpleNamespace(type=TEXT, data=data)
 
 
-def test_api_key_from_jwt_returns_none_without_claim():
-    jwt = _fake_jwt(None)
-    assert api_key_from_jwt(jwt) is None
+def frame(**fields) -> SimpleNamespace:
+    return text(json.dumps(fields))
 
 
-def test_api_key_from_jwt_returns_none_for_malformed_token():
-    assert api_key_from_jwt("not-a-jwt") is None
+class FakeWS:
+    """Сценарий входящих сообщений; исключение в списке выбрасывается из receive()."""
 
+    def __init__(self, incoming: list) -> None:
+        self._incoming = list(incoming)
+        self.sent: list[str] = []
+        self.closed = False
 
-def test_parse_ladoga_leak_detected():
-    rk = "APIKEY.0.ul_eav.ladoga_stm.event.1.12055965"
-    body = json.dumps(
-        {"event_code": 1, "message": "leakage_detected", "modem_id": 12055965, "timestamp": 1794578508}
-    ).encode()
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
 
-    event = parse_delivery(rk, body)
+    async def receive(self, timeout: float | None = None):
+        assert self._incoming, "сценарий исчерпан: клиент ждёт сообщение, которого нет"
+        item = self._incoming.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
-    assert event == {"kind": "leak", "modem_id": "12055965", "bool": True}
+    async def close(self) -> None:
+        self.closed = True
 
 
-def test_parse_ladoga_leak_fixed_by_message_fallback():
-    """Реальный прибор прислал code=2, а не "сухой" 0 из дефолтных правил — разбор
-    должен упасть на запасной путь по Message, а не промолчать."""
-    rk = "APIKEY.0.ul_eav.ladoga_stm.event.2.12055965"
-    body = json.dumps({"event_code": 2, "message": "leakage_fixed", "modem_id": 12055965}).encode()
+def make_client(jwt: str, refreshed_jwt: str | None = None):
+    account = SimpleNamespace(jwt=jwt, async_refresh=AsyncMock(return_value=refreshed_jwt))
+    main = SimpleNamespace(data={}, async_set_updated_data=MagicMock())
+    leak = SimpleNamespace(data={}, async_set_updated_data=MagicMock())
+    charging = SimpleNamespace(data={}, async_set_updated_data=MagicMock())
+    client = WaviotEventsClient(MagicMock(), account, main, leak, charging)
+    return client, account, main, leak, charging
 
-    event = parse_delivery(rk, body)
 
-    assert event == {"kind": "leak", "modem_id": "12055965", "bool": False}
+def test_jwt_expires_at_reads_exp_from_standard_base64():
+    exp = time.time() + 600
+    assert _jwt_expires_at(make_jwt(exp)) == pytest.approx(exp)
 
 
-def test_parse_phobos_relay_on_event_code():
-    rk = "APIKEY.0.ul_eav.phobos3L_dualcore_stm.event.519.11773968"
-    body = json.dumps({"event_code": 519, "modem_id": 11773968, "timestamp": 1794578523}).encode()
+@pytest.mark.parametrize("token", ["", "abc", "a.b.c", "a.e30=.c"])
+def test_jwt_expires_at_returns_none_for_malformed_token(token):
+    assert _jwt_expires_at(token) is None
 
-    event = parse_delivery(rk, body)
 
-    assert event == {"kind": "relay", "modem_id": "11773968", "bool": True}
+async def test_authorize_sends_current_token_and_returns_server_expiry():
+    jwt = make_jwt(time.time() + 600)
+    client, account, *_ = make_client(jwt)
+    ws = FakeWS([text("Authorized to 1234567890")])
 
+    expires_at = await client._authorize(ws)
 
-def test_parse_phobos_relay_off_event_code():
-    rk = "APIKEY.0.ul_eav.phobos3L_dualcore_stm.event.518.11773968"
-    body = json.dumps({"event_code": 518, "modem_id": 11773968}).encode()
+    assert ws.sent == [jwt]
+    assert expires_at == 1234567890
+    account.async_refresh.assert_not_awaited()
 
-    event = parse_delivery(rk, body)
 
-    assert event == {"kind": "relay", "modem_id": "11773968", "bool": False}
+async def test_authorize_refreshes_token_that_is_about_to_expire():
+    fresh = make_jwt(time.time() + 600)
+    client, account, *_ = make_client(make_jwt(time.time() + 10), refreshed_jwt=fresh)
+    ws = FakeWS([text("Authorized to 1")])
 
+    await client._authorize(ws)
 
-def test_parse_phobos_timer0_action_off_is_not_any_nonzero():
-    """Живой баг: timer0_action — код действия (1=выкл, 2=вкл), не булево 0/1.
-    Раньше "любое ненулевое = включено" ломало состояние после нескольких быстрых
-    переключений подряд (реле залипало на "включено")."""
-    rk = "APIKEY.0.ul_eav.phobos3L_dualcore_stm.electro5.setting.timer0_action.11773968"
-    body = json.dumps({"modem_id": 11773968, "obis_code": "timer0_action", "value": 1}).encode()
+    assert ws.sent == [fresh]
+    account.async_refresh.assert_awaited_once()
 
-    event = parse_delivery(rk, body)
 
-    assert event == {"kind": "relay", "modem_id": "11773968", "bool": False}
+async def test_unauthorized_reply_makes_next_attempt_use_fresh_token():
+    stale = make_jwt(time.time() + 600)
+    fresh = make_jwt(time.time() + 900)
+    client, account, *_ = make_client(stale, refreshed_jwt=fresh)
 
+    with pytest.raises(_Unauthorized):
+        await client._authorize(FakeWS([text("Unauthorized")]))
+    account.async_refresh.assert_not_awaited()
 
-def test_parse_phobos_timer0_action_on():
-    rk = "APIKEY.0.ul_eav.phobos3L_dualcore_stm.electro5.setting.timer0_action.11773968"
-    body = json.dumps({"modem_id": 11773968, "obis_code": "timer0_action", "value": 2}).encode()
+    ws = FakeWS([text("Authorized to 1")])
+    await client._authorize(ws)
 
-    event = parse_delivery(rk, body)
+    assert ws.sent == [fresh]
+    account.async_refresh.assert_awaited_once()
 
-    assert event == {"kind": "relay", "modem_id": "11773968", "bool": True}
 
+async def test_authorize_fails_when_server_closes_connection():
+    client, *_ = make_client(make_jwt(time.time() + 600))
 
-def test_parse_phobos_timer0_action_unknown_value_is_skipped():
-    rk = "APIKEY.0.ul_eav.phobos3L_dualcore_stm.electro5.setting.timer0_action.11773968"
-    body = json.dumps({"modem_id": 11773968, "obis_code": "timer0_action", "value": 0}).encode()
+    with pytest.raises(ConnectionError):
+        await client._authorize(FakeWS([SimpleNamespace(type=CLOSED, data=None)]))
 
-    assert parse_delivery(rk, body) is None
 
+async def test_listen_applies_events_and_returns_on_close():
+    client, _, main, leak, charging = make_client(make_jwt(time.time() + 600))
+    ws = FakeWS(
+        [
+            frame(kind="leak", modem_id="1", bool=True),
+            frame(kind="relay", modem_id="2", bool=False),
+            frame(kind="charger_state", modem_id="3", value=EVSE_STATE_CHARGING),
+            SimpleNamespace(type=CLOSED, data=None),
+        ]
+    )
 
-def test_parse_phobos_relay_state_eav_is_boolean_not_action_code():
-    rk = "APIKEY.0.ul_eav.phobos3L_dualcore_stm.electro5.query.0_0_96_3_10_255_2.11773968"
-    body = json.dumps({"modem_id": 11773968, "obis_code": "0_0_96_3_10_255_2", "value": 1}).encode()
+    await client._listen(ws, time.time() + 600)
 
-    event = parse_delivery(rk, body)
+    leak.async_set_updated_data.assert_called_once_with({"1": True})
+    main.async_set_updated_data.assert_called_once_with({"2": {"on": False}})
+    status = charging.async_set_updated_data.call_args.args[0]["3"]
+    assert status["state"] == EVSE_STATE_CHARGING and status["on"] is True
 
-    assert event == {"kind": "relay", "modem_id": "11773968", "bool": True}
 
+async def test_listen_sends_fresh_token_when_receive_times_out():
+    fresh = make_jwt(time.time() + 900)
+    client, account, *_ = make_client(make_jwt(time.time() + 10), refreshed_jwt=fresh)
+    ws = FakeWS([TimeoutError(), text("Authorized to 99"), SimpleNamespace(type=CLOSED, data=None)])
 
-def test_parse_charger_inst_power():
-    rk = "APIKEY.0.ul_eav.wbox_nvt_wa_stm.ev.tag.CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_inst_power.8456524"
-    body = json.dumps(
-        {"modem_id": 8456524, "obis_code": "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_inst_power", "value": 3500}
-    ).encode()
+    await client._listen(ws, time.time() + 10)
 
-    event = parse_delivery(rk, body)
+    assert ws.sent == [fresh]
+    account.async_refresh.assert_awaited_once()
 
-    assert event == {
-        "kind": "charger_power",
-        "modem_id": "8456524",
-        "obis_code": "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_inst_power",
-        "value": 3500,
-    }
 
+async def test_listen_does_not_refresh_token_that_is_still_fresh():
+    current = make_jwt(time.time() + 600)
+    client, account, *_ = make_client(current)
+    ws = FakeWS([TimeoutError(), SimpleNamespace(type=CLOSED, data=None)])
 
-def test_parse_charger_max_power_limit_is_distinct_from_max_power():
-    """max_power_limit содержит подстроку "max_power" — раньше substring-матчинг
-    (и в Go, и тут) ловил обоими одной веткой и затирал max_power значением потолка."""
-    rk = "APIKEY.0.ul_eav.wbox_nvt_wa_stm.ev.tag.CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_max_power_limit.8456524"
-    body = json.dumps(
-        {"modem_id": 8456524, "obis_code": "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_max_power_limit", "value": 11000}
-    ).encode()
+    await client._listen(ws, time.time() + 600)
 
-    event = parse_delivery(rk, body)
+    assert ws.sent == [current]
+    account.async_refresh.assert_not_awaited()
 
-    assert event["kind"] == "charger_power"
-    assert event["obis_code"] == "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_max_power_limit"
-    assert event["value"] == 11000
 
+async def test_listen_returns_on_unauthorized_and_asks_for_fresh_token_next_time():
+    client, *_ = make_client(make_jwt(time.time() + 600))
 
-def test_parse_charger_state():
-    rk = "APIKEY.0.ul_eav.wbox_nvt_wa_stm.ev.tag.CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_state.8456524"
-    body = json.dumps(
-        {"modem_id": 8456524, "obis_code": "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_state", "value": 4}
-    ).encode()
+    await client._listen(FakeWS([text("Unauthorized")]), time.time() + 600)
 
-    event = parse_delivery(rk, body)
+    assert client._refresh_next is True
 
-    assert event == {"kind": "charger_state", "modem_id": "8456524", "value": 4}
 
+def test_handle_frame_ignores_garbage():
+    client, _, main, leak, charging = make_client("x")
 
-def test_parse_charger_state_with_nonzero_n_segment():
-    """Живой баг: у зарядки второй сегмент routing key — "4", а не "0", как у Ладоги/
-    Фобоса. bind был жёстко "0.ul_eav.#" и события зарядки вообще не долетали до
-    очереди. Разбор от этого сегмента не зависит — фиксируем это явно."""
-    rk = "APIKEY.4.ul_eav.wbox_nvt_wa_stm.electro5.setting.CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_state.11968025"
-    body = json.dumps(
-        {"modem_id": 11968025, "obis_code": "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_state", "value": 3}
-    ).encode()
+    for raw in ["не json", "[1, 2]", "null", json.dumps({"kind": "leak"}), json.dumps({"modem_id": "1"})]:
+        client._handle_frame(raw)
+    client._handle_frame(json.dumps({"kind": "unknown", "modem_id": "1"}))
 
-    event = parse_delivery(rk, body)
+    for coordinator in (main, leak, charging):
+        coordinator.async_set_updated_data.assert_not_called()
 
-    assert event == {"kind": "charger_state", "modem_id": "11968025", "value": 3}
 
+def test_charger_power_uses_exact_obis_not_substring():
+    client, _, _, _, charging = make_client("x")
+    prefix = "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_"
 
-def test_parse_charger_relay():
-    rk = "APIKEY.0.ul_eav.wbox_nvt_wa_stm.ev.tag.CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_relay.8456524"
-    body = json.dumps(
-        {"modem_id": 8456524, "obis_code": "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD_relay", "value": 1}
-    ).encode()
+    client._handle_frame(json.dumps({"kind": "charger_power", "modem_id": "5", "obis_code": prefix + "max_power_limit", "value": 11000}))
+    client._handle_frame(json.dumps({"kind": "charger_power", "modem_id": "5", "obis_code": prefix + "inst_power", "value": 3500}))
 
-    event = parse_delivery(rk, body)
+    # data у заглушки координатора не обновляется, поэтому каждый вызов считается от пустого
+    first, second = (c.args[0]["5"] for c in charging.async_set_updated_data.call_args_list)
+    assert first == {"max_power_limit": 11000.0}
+    assert second == {"power": 3500.0}
 
-    assert event == {"kind": "charger_relay", "modem_id": "8456524", "bool": True}
 
+def test_charger_relay_sets_on_flag():
+    client, _, _, _, charging = make_client("x")
 
-def test_parse_unknown_eav_obis_is_skipped():
-    rk = "APIKEY.0.ul_eav.wallhub_stm.electro5.setting.SSERIAL_CMD_TEMPERATURE_humidity.12442918"
-    body = json.dumps(
-        {"modem_id": 12442918, "obis_code": "SSERIAL_CMD_TEMPERATURE_humidity", "value": 55}
-    ).encode()
+    client._handle_frame(json.dumps({"kind": "charger_relay", "modem_id": "5", "bool": True}))
 
-    assert parse_delivery(rk, body) is None
-
-
-def test_parse_invalid_json_is_skipped():
-    assert parse_delivery("APIKEY.0.ul_eav.x.event.1.1", b"not json") is None
-
-
-def test_parse_unknown_body_shape_is_skipped():
-    assert parse_delivery("APIKEY.0.ul_eav.x.y.1", json.dumps({"foo": "bar"}).encode()) is None
-
-
-def test_mask_queue_name_hides_api_key():
-    masked = _mask_queue_name("guest.pj8apk52san13utrx96nty7qtpkp7rh85iesog8ynqlip40ik4rpa5rv1beujg0c.78c965ec308b")
-
-    assert "pj8apk52san13utrx96nty7qtpkp7rh85iesog8ynqlip40ik4rpa5rv1beujg0c" not in masked
-    assert masked == "guest.***jg0c.78c965ec308b"
-
-
-def test_mask_queue_name_passthrough_for_unexpected_shape():
-    assert _mask_queue_name("not-a-guest-queue") == "not-a-guest-queue"
+    charging.async_set_updated_data.assert_called_once_with({"5": {"on": True}})
