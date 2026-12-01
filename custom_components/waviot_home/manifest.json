@@ -1,11 +1,12 @@
 {
   "domain": "waviot_home",
   "name": "WAVIoT HOME",
+  "categories": ["energy"],
   "codeowners": ["@maxdratcev"],
   "config_flow": true,
   "documentation": "https://github.com/MaxDrattcev/waviot-hass",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/MaxDrattcev/waviot-hass/issues",
   "requirements": [],
-  "version": "0.4.0"
+  "version": "0.4.1"
 }
