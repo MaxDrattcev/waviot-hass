@@ -1,6 +1,7 @@
 """Управление токенами одного Waviot-аккаунта: ротация и восстановление мёртвой сессии."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
@@ -31,6 +32,9 @@ class WaviotAccount:
         self._hass = hass
         self._entry = entry
         self._client = client
+        # параллельные запросы с одним протухшим токеном не должны обновлять его по очереди:
+        # refresh-токен одноразовый, второе обновление тем же токеном убило бы сессию
+        self._refresh_lock = asyncio.Lock()
         self._tokens = WaviotTokens(
             jwt=entry.data[CONF_JWT], refresh=entry.data[CONF_REFRESH_TOKEN]
         )
@@ -73,10 +77,13 @@ class WaviotAccount:
 
     async def async_call(self, func: Callable[[str], Awaitable[T]]) -> T:
         """Вызвать func(jwt); при 401 обновить токен и повторить один раз."""
+        jwt = self.jwt
         try:
-            return await func(self.jwt)
+            return await func(jwt)
         except WaviotApiError as err:
             if err.status != 401:
                 raise
-        jwt = await self.async_refresh()
+        async with self._refresh_lock:
+            # пока ждали замок, соседний запрос мог уже обновить токен
+            jwt = await self.async_refresh() if self.jwt == jwt else self.jwt
         return await func(jwt)

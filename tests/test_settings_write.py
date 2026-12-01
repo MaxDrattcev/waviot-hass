@@ -323,9 +323,44 @@ async def test_charger_number_error_raises():
         await _number("hour_start_day_tariff", {}, client).async_set_native_value(6)
 
 
-def test_charger_number_bounds_are_hours_of_day():
+def test_charger_tariff_number_bounds_are_hours_of_day():
     for spec in WBOX_CONFIG_NUMBERS:
-        assert (spec.minimum, spec.maximum) == (0, 23)
+        if "tariff" in spec.key:
+            assert (spec.minimum, spec.maximum) == (0, 23)
+
+
+async def test_charger_max_charge_power_is_written_in_watts():
+    """В HA кВт, на проводе Вт (как max_balancing_power)."""
+    client = _client(charger_update_object=AsyncMock())
+    await _number("max_charge_power", {}, client).async_set_native_value(7.5)
+    client.charger_update_object.assert_awaited_once_with(
+        MODEM, "jwt", CHARGER_SETTINGS_CMD, {"max_charge_power": 7500}
+    )
+
+
+async def test_charger_max_charge_time_written_unscaled():
+    client = _client(charger_update_object=AsyncMock())
+    await _number("max_charge_time", {}, client).async_set_native_value(90)
+    assert [c.args[3] for c in client.charger_update_object.await_args_list] == [
+        {"max_charge_time": 90},
+    ]
+
+
+def test_case_temperature_limit_is_not_writable():
+    """Предел температуры корпуса — защитный параметр: в приложении его нельзя менять,
+    поэтому и в HA числа для него нет."""
+    assert "case_temp_limit" not in {s.key for s in WBOX_CONFIG_NUMBERS}
+
+
+def test_charge_limit_switch_is_followed_by_its_number_in_same_group():
+    names = {s.key: s.name for s in WBOX_CONFIG_SWITCHES} | {s.key: s.name for s in WBOX_CONFIG_NUMBERS}
+    for flag, value in (
+        ("charge_time_limit_enabled", "max_charge_time"),
+        ("charge_power_limit_enabled", "max_charge_power"),
+    ):
+        group = names[flag].split(":")[0]
+        assert names[value].startswith(group + ":")
+        assert names[flag] < names[value]  # по алфавиту сначала переключатель
 
 
 def _schedule_time(key: str, status: dict, client: MagicMock) -> WaviotScheduleTime:
@@ -490,13 +525,9 @@ def test_every_write_field_exists_in_the_object_the_app_writes():
         assert spec.field in CHARGER_OBJECT_FIELDS[CHARGER_SCHEDULER_CMD], spec.key
 
 
-def test_only_settings_present_in_the_mobile_app_are_writable():
-    """Приложение не показывает и не меняет пределы мощности/времени и температуру корпуса —
-    управлять ими из HA тоже не даём (и «максимум балансировки» только читаем: граница слайдера)."""
-    not_in_app = {
-        "charge_power_limit_enabled", "charge_time_limit_enabled", "max_charge_power",
-        "max_charge_time", "case_temp_limit", "max_balancing_power",
-    }
+def test_max_balancing_power_is_read_only():
+    """«Максимум балансировки» только читаем: это граница слайдера мощности."""
+    not_in_app = {"max_balancing_power"}
     written = (
         {s.field for s in WBOX_CONFIG_SWITCHES}
         | {s.field for s in WBOX_CONFIG_NUMBERS}
@@ -709,3 +740,14 @@ def test_last_contact_is_not_exposed_anywhere():
         s.key for s in WALLHUB_SENSORS
     }
     assert "last_contact" not in keys
+
+
+def test_charge_limit_numbers_have_device_classes_for_icons():
+    by_key = {s.key: s.device_class for s in WBOX_CONFIG_NUMBERS}
+    assert by_key["max_charge_time"] == "duration"
+    assert by_key["max_charge_power"] == "power"
+    num = WaviotChargerConfigNumber(
+        _coordinator({}), _client(), _account(), _device(),
+        next(s for s in WBOX_CONFIG_NUMBERS if s.key == "max_charge_power"),
+    )
+    assert num.device_class == "power"

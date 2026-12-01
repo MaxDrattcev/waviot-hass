@@ -126,10 +126,11 @@ def test_aqua_parses_liters_and_heartbeat_voltage():
     assert status == {"meter": 1000.0, "voltage": 3.6}
 
 
-def test_gefest_divides_full_1_by_1000():
+def test_gefest_meter_comes_from_eav_not_from_full_1():
+    """Гефест — теплосчётчик (Гкал): показание берёт координатор из EAV, `full_1` не используем."""
     raw = {"common": _online_common(), "full_1": 5000.0, "heartbeat": {"voltage": 3.5}}
     status = parse_device_status(HW_TYPE_GEFEST, raw)
-    assert status == {"meter": 5.0, "voltage": 3.5}
+    assert status == {"meter": None, "voltage": 3.5}
 
 
 def test_betar_meter_and_voltage_come_from_eav_not_from_batch():
@@ -290,12 +291,34 @@ def test_wbox_parses_fields_the_mobile_app_uses():
     assert status["sw_version"] == "1.2.2, 2.2.3"
 
 
+def test_wbox_charge_limits_and_case_temp_are_parsed():
+    """Лимиты зарядки: время — минуты, мощность Вт -> кВт, предел температуры корпуса — °C."""
+    raw = _wbox_full_raw()
+    raw["CHARGER_CMD_CHARGE_SETTINGS"].update(
+        charge_time_limit_enabled=1, max_charge_time=60,
+        charge_power_limit_enabled=0, max_charge_power=10000, case_temp_limit=85,
+    )
+    status = parse_device_status(HW_TYPE_WBOX, raw)
+    assert status["charge_time_limit_enabled"] is True
+    assert status["max_charge_time"] == 60
+    assert status["charge_power_limit_enabled"] is False
+    assert status["max_charge_power"] == 10.0
+    assert status["case_temp_limit"] == 85
+
+
+def test_wbox_charge_limits_unknown_without_settings_object():
+    raw = {"common": _online_common(), "CHARGER_DEVICE_EVSE_SHORT_NEW_CMD": _wbox_short_cmd(4)}
+    status = parse_device_status(HW_TYPE_WBOX, raw)
+    for key in ("charge_time_limit_enabled", "max_charge_time", "charge_power_limit_enabled",
+                "max_charge_power", "case_temp_limit"):
+        assert status[key] is None, key
+
+
 def test_wbox_has_no_fields_the_mobile_app_does_not_show():
-    """Пределы мощности, времени и температуры корпуса, сигналы и версии плат в приложении
-    не показываются — в статус не попадают."""
+    """Сигналы и версии плат отдельными ключами статуса не нужны: диагностика связи живёт
+    в coordinator.link."""
     status = parse_device_status(HW_TYPE_WBOX, _wbox_full_raw())
-    for key in ("charge_power_limit_enabled", "max_charge_power", "charge_time_limit_enabled",
-                "max_charge_time", "case_temp_limit", "last_card", "rssi", "snr", "board_temp",
+    for key in ("last_card", "rssi", "snr", "board_temp",
                 "wa1470_rssi", "lte_rssi", "wifi_rssi", "sw_version_1", "hw_version_1",
                 "esp_fw", "nvt_fw"):
         assert key not in status, key

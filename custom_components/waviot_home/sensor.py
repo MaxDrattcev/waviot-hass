@@ -11,6 +11,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import (
     PERCENTAGE,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
     UnitOfApparentPower,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
@@ -23,6 +24,7 @@ from homeassistant.const import (
     UnitOfVolume,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -54,7 +56,15 @@ async def async_setup_entry(
     runtime = entry.runtime_data
     coordinator = runtime.main_coordinator
     entities: list[SensorEntity] = []
+    _remove_legacy_gefest_water_sensors(hass, runtime.devices)
     for device in runtime.devices:
+        entities.extend(
+            [
+                WaviotRssiSensor(coordinator, device),
+                WaviotSnrSensor(coordinator, device),
+                WaviotLastSeenSensor(coordinator, device),
+            ]
+        )
         if device.kind == HW_TYPE_AQUA:
             # liter_forw приходит в м³ (так показывает и мобильное приложение), несмотря на имя
             entities.append(
@@ -64,7 +74,7 @@ async def async_setup_entry(
             )
             entities.append(WaviotVoltageSensor(coordinator, device))
         elif device.kind == HW_TYPE_GEFEST:
-            entities.append(WaviotWaterMeterSensor(coordinator, device, "Горячая вода"))
+            entities.append(WaviotHeatMeterSensor(coordinator, device))
             entities.append(WaviotVoltageSensor(coordinator, device))
         elif device.kind == HW_TYPE_BETAR:
             entities.append(WaviotGasMeterSensor(coordinator, device))
@@ -89,6 +99,19 @@ async def async_setup_entry(
             )
     async_add_entities(entities)
     _setup_phobos_sensors(entry, coordinator, async_add_entities)
+
+
+def _remove_legacy_gefest_water_sensors(
+    hass: HomeAssistant, devices: list[WaviotDeviceInfo]
+) -> None:
+    """Раньше Гефест ошибочно показывался как «Горячая вода» (литры): убираем эту сущность."""
+    registry = er.async_get(hass)
+    for device in devices:
+        if device.kind != HW_TYPE_GEFEST:
+            continue
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"{device.modem_id}_meter")
+        if entity_id:
+            registry.async_remove(entity_id)
 
 
 def _setup_phobos_sensors(
@@ -145,14 +168,59 @@ class _WaviotSensorBase(CoordinatorEntity, SensorEntity):
         return super().available and self._status is not None
 
 
-class WaviotWaterMeterSensor(_WaviotSensorBase):
-    """Счётчик воды aqua/gefest.
+class _WaviotLinkSensor(_WaviotSensorBase):
+    """Диагностика связи любого прибора. Данные из `coordinator.link`, а не из статуса:
+    у офлайн-прибора статуса нет, а «последняя связь» нужна именно тогда."""
 
-    aqua маркируется как холодная вода, gefest — как горячая. Официальное
-    приложение так их не разделяет (gefest проходит у него отдельной категорией
-    теплосчётчика), но для пользователя разделение на холодную и горячую
-    понятнее, чем два одинаковых "расхода воды".
-    """
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _link_key = ""
+
+    def __init__(self, coordinator: WaviotMainCoordinator, device: WaviotDeviceInfo, name: str) -> None:
+        super().__init__(coordinator, device, self._link_key, name)
+
+    @property
+    def _link(self) -> dict | None:
+        return self.coordinator.link.get(self._device.modem_id)
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success and self._link is not None
+
+    @property
+    def native_value(self):
+        link = self._link
+        return link.get(self._link_key) if link else None
+
+
+class WaviotRssiSensor(_WaviotLinkSensor):
+    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
+    _link_key = "rssi"
+
+    def __init__(self, coordinator: WaviotMainCoordinator, device: WaviotDeviceInfo) -> None:
+        super().__init__(coordinator, device, "Уровень сигнала")
+
+
+class WaviotSnrSensor(_WaviotLinkSensor):
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "dB"
+    _link_key = "snr"
+
+    def __init__(self, coordinator: WaviotMainCoordinator, device: WaviotDeviceInfo) -> None:
+        super().__init__(coordinator, device, "SNR")
+
+
+class WaviotLastSeenSensor(_WaviotLinkSensor):
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _link_key = "last_seen"
+
+    def __init__(self, coordinator: WaviotMainCoordinator, device: WaviotDeviceInfo) -> None:
+        super().__init__(coordinator, device, "Последняя связь")
+
+
+class WaviotWaterMeterSensor(_WaviotSensorBase):
+    """Счётчик холодной воды aqua."""
 
     _attr_device_class = SensorDeviceClass.WATER
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
@@ -162,10 +230,26 @@ class WaviotWaterMeterSensor(_WaviotSensorBase):
         coordinator: WaviotMainCoordinator,
         device: WaviotDeviceInfo,
         name: str,
-        unit: str = UnitOfVolume.LITERS,
+        unit: str,
     ) -> None:
         super().__init__(coordinator, device, "meter", name)
         self._attr_native_unit_of_measurement = unit
+
+    @property
+    def native_value(self) -> float | None:
+        status = self._status
+        return status.get("meter") if status else None
+
+
+class WaviotHeatMeterSensor(_WaviotSensorBase):
+    """Теплосчётчик gefest: накопленная тепловая энергия в Гкал (как в приложении)."""
+
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = UnitOfEnergy.GIGA_CALORIE
+
+    def __init__(self, coordinator: WaviotMainCoordinator, device: WaviotDeviceInfo) -> None:
+        super().__init__(coordinator, device, "heat", "Тепловая энергия")
 
     @property
     def native_value(self) -> float | None:

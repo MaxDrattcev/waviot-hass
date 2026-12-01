@@ -57,6 +57,15 @@ WALLHUB_INDICATION_CMD = "SSERIAL_CMD_INDICATION_TIMEOUT"
 
 # Числовые настройки счётчика Фобос (OBIS-команды мобильного приложения).
 PHOBOS_POWERSHARING_CMD = "powersharing"
+# Настройки Фобоса, которые облако отдаёт только после команды чтения (downlink с data=null),
+# как делает мобильное приложение перед показом экрана: ключ статуса -> команда.
+PHOBOS_READ_COMMANDS: dict[str, str] = {
+    "instant_period": "1.0.0.8.9.255_2",
+    "power_limit": "0.0.17.0.0.255_3",
+    "time_turn_off": "0.0.17.0.0.255_6",
+    "time_turn_on": "0.0.17.0.0.255_7",
+    "powersharing_enabled": PHOBOS_POWERSHARING_CMD,
+}
 
 CHARGER_POLL_ATTEMPTS = 10
 CHARGER_POLL_INTERVAL = 2.0
@@ -208,6 +217,18 @@ class WaviotClient:
             return None
         return float(value)
 
+    async def get_relay_command(self, modem_id: str, jwt: str) -> list[dict[str, Any]]:
+        """Последняя запись EAV timer0_action (команда реле); новая идёт первой."""
+        headers = {"Authorization": f"Bearer {jwt}", "no-redirect": "true"}
+        params = {"type": "value", "obis_code": "timer0_action", "modem_id": modem_id, "limit": "1"}
+        async with self._session.get(EAV_URL, headers=headers, params=params) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise WaviotApiError(resp.status, text)
+            data = await resp.json(content_type=None)
+        records = data.get(modem_id) if isinstance(data, dict) else None
+        return [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
+
     async def get_last_leak_event(self, modem_id: str, jwt: str) -> dict[str, Any] | None:
         """Последняя запись журнала water7.event датчика протечки (как запрашивает приложение)."""
         headers = {"Authorization": f"Bearer {jwt}", "no-redirect": "true"}
@@ -221,6 +242,18 @@ class WaviotClient:
         if isinstance(records, list) and records and isinstance(records[0], dict):
             return records[0]
         return None
+
+    async def get_relay_journal(self, modem_id: str, jwt: str, limit: int = 30) -> list[dict[str, Any]]:
+        """Последние пачки журнала событий Фобоса (electro5.event), новые первыми."""
+        headers = {"Authorization": f"Bearer {jwt}", "no-redirect": "true"}
+        params = {"modem_id": modem_id, "tag": "electro5.event", "limit": str(limit)}
+        async with self._session.get(ROLL_URL, headers=headers, params=params) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise WaviotApiError(resp.status, text)
+            data = await resp.json(content_type=None)
+        records = data.get(modem_id) if isinstance(data, dict) else None
+        return [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
 
     async def get_last_charge_session(self, modem_id: str, jwt: str) -> dict[str, Any] | None:
         """Последняя запись истории зарядок wbox (самая новая идёт первой)."""
@@ -249,13 +282,21 @@ class WaviotClient:
         records = data.get(modem_id) if isinstance(data, dict) else None
         return records if isinstance(records, list) else []
 
-    async def set_power_with_timer(self, modem_id: str, jwt: str, turn_on: bool) -> None:
-        """Управление реле phobos: POST timer0-команда, затем ждать исполнения."""
+    async def set_power_with_timer(
+        self, modem_id: str, jwt: str, turn_on: bool, duration: int = 0
+    ) -> None:
+        """Управление реле phobos: POST timer0-команда, затем ждать исполнения.
+
+        duration — секунды до автоматического возврата реле в исходное состояние
+        (0 — не возвращать), как в мобильном приложении.
+        """
+        if duration < 0:
+            raise ValueError("duration must be >= 0")
         body = {
             "cmd": "timer0",
             "data": {
                 "action": 4 if turn_on else 3,
-                "duration": 0,
+                "duration": duration,
                 "number": 0,
                 "period": 0,
                 "timestamp": int(time.time()) + 86400,
@@ -384,6 +425,13 @@ class WaviotClient:
     ) -> None:
         """Длительность индикации СмартХаба: {"timeout": секунды} или {"infinite": true}."""
         await self._send_charger_cmd(modem_id, jwt, WALLHUB_INDICATION_CMD, data)
+
+    async def phobos_request_read(self, modem_id: str, jwt: str, cmd: str) -> None:
+        """Попросить прибор прочитать настройку в облако (результат — в следующих опросах).
+
+        Не ждём выполнения: Фобос отвечает по радио, когда выходит на связь.
+        """
+        await self._send_downlink(modem_id, jwt, {"cmd": cmd, "data": None})
 
     async def phobos_write_number(
         self, modem_id: str, jwt: str, obis_cmd: str, value: int

@@ -3,7 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.components.number import (
+    NumberDeviceClass,
+    NumberEntity,
+    NumberMode,
+    RestoreNumber,
+)
 from homeassistant.const import UnitOfPower, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -52,6 +57,7 @@ async def async_setup_entry(
             entities.append(
                 WaviotPowersharingNumber(coordinator, runtime.client, runtime.account, device)
             )
+            entities.append(WaviotRelayTimerNumber(device))
     async_add_entities(entities)
 
 
@@ -130,8 +136,8 @@ class WaviotChargerMaxPowerNumber(CoordinatorEntity[WaviotChargingCoordinator], 
 class ChargerNumberSpec:
     """Числовая настройка станции wbox (объект CHARGER_CMD_CHARGE_SETTINGS).
 
-    Только настройки, которые есть в мобильном приложении. Границы — по смыслу поля
-    (час суток): в самом приложении диапазонов нет.
+    Границы — по смыслу поля (час суток, минуты, кВт): в самом приложении диапазонов нет.
+    scale — множитель при записи: в HA кВт, на проводе Вт.
     """
 
     key: str
@@ -141,11 +147,23 @@ class ChargerNumberSpec:
     maximum: float
     step: float
     unit: str
+    scale: float = 1
+    device_class: NumberDeviceClass | None = None
 
 
 # Имена подобраны под алфавитную сортировку HA: «Тарифы: два тарифа» (переключатель)
 # идёт перед «Тарифы: начало …».
 WBOX_CONFIG_NUMBERS: tuple[ChargerNumberSpec, ...] = (
+    ChargerNumberSpec(
+        key="max_charge_time", name="Лимит зарядки по времени: максимум",
+        field="max_charge_time", minimum=0, maximum=1440, step=1, unit=UnitOfTime.MINUTES,
+        device_class=NumberDeviceClass.DURATION,
+    ),
+    ChargerNumberSpec(
+        key="max_charge_power", name="Лимит зарядки по мощности: максимум",
+        field="max_charge_power", minimum=0, maximum=22, step=0.1,
+        unit=UnitOfPower.KILO_WATT, scale=1000, device_class=NumberDeviceClass.POWER,
+    ),
     ChargerNumberSpec(
         key="hour_start_day_tariff", name="Тарифы: начало дневного", field="hour_start_day_tariff",
         minimum=0, maximum=23, step=1, unit=UnitOfTime.HOURS,
@@ -184,6 +202,7 @@ class WaviotChargerConfigNumber(CoordinatorEntity[WaviotChargingCoordinator], Nu
         self._attr_native_max_value = spec.maximum
         self._attr_native_step = spec.step
         self._attr_native_unit_of_measurement = spec.unit
+        self._attr_device_class = spec.device_class
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device.modem_id)},
             name=device.title,
@@ -207,7 +226,7 @@ class WaviotChargerConfigNumber(CoordinatorEntity[WaviotChargingCoordinator], Nu
     async def async_set_native_value(self, value: float) -> None:
         spec = self._spec
         baseline = self._status.get(spec.key) if self._status else None
-        wire_value = round(value)
+        wire_value = round(value * spec.scale)
         try:
             await self._account.async_call(
                 lambda jwt: self._client.charger_update_object(
@@ -233,14 +252,14 @@ class PhobosNumberSpec:
     device_class: NumberDeviceClass | None = None
     # Допустимые значения приложения: 0 (выключено) либо от minimum_active
     minimum_active: float | None = None
-    enabled_default: bool = False
+    enabled_default: bool = True
 
 
 PHOBOS_NUMBERS: tuple[PhobosNumberSpec, ...] = (
     PhobosNumberSpec(
         key="instant_period", name="Мгновенные данные: период отправки",
         obis="1.0.0.8.9.255_2", minimum=0, maximum=3600, unit=UnitOfTime.SECONDS,
-        device_class=NumberDeviceClass.DURATION, minimum_active=10, enabled_default=True,
+        device_class=NumberDeviceClass.DURATION, minimum_active=10,
     ),
     PhobosNumberSpec(
         key="power_limit", name="Ограничение мощности: порог отключения",
@@ -359,7 +378,6 @@ class WaviotPowersharingNumber(_PhobosConfigNumberBase):
     _attr_native_step = 0.1
     _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
     _attr_device_class = NumberDeviceClass.POWER
-    _attr_entity_registry_enabled_default = False
     _attr_name = "Балансировка: лимит"
 
     def __init__(
@@ -376,8 +394,9 @@ class WaviotPowersharingNumber(_PhobosConfigNumberBase):
         enabled = status.get("powersharing_enabled")
         if enabled is None:
             raise HomeAssistantError(
-                "Текущее состояние балансировки неизвестно: откройте настройки счётчика "
-                "в приложении или сначала включите/выключите переключатель «Балансировка: включена»"
+                "Состояние балансировки ещё не прочитано с прибора: запрос отправлен, прибор отвечает "
+                "по радио за несколько минут. Если значение не появится, повтор будет через час; "
+                "возможно, этот счётчик не поддерживает настройку"
             )
         baseline = status.get("powersharing_max")
         try:
@@ -389,4 +408,48 @@ class WaviotPowersharingNumber(_PhobosConfigNumberBase):
         except WaviotApiError as err:
             raise HomeAssistantError(f"Не удалось изменить лимит балансировки: {err}") from err
         self._pending.set(value, baseline)
+        self.async_write_ha_state()
+
+
+RELAY_TIMER_DEFAULT_MINUTES = 10
+RELAY_TIMER_MAX_MINUTES = 1440  # сутки: предел duration у прибора, 86400 с
+RELAY_TIMER_NUMBER_KEY = "relay_timer_minutes"
+
+
+class WaviotRelayTimerNumber(RestoreNumber):
+    """Сколько минут держать реле при нажатии «Реле на время: включить/выключить».
+
+    Только значение для кнопок рядом: на прибор оно не пишется. Хранится в HA и
+    восстанавливается после перезапуска.
+    """
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_name = "Реле на время: длительность"
+    _attr_icon = "mdi:timer-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_mode = NumberMode.BOX
+    _attr_native_min_value = 1
+    _attr_native_max_value = RELAY_TIMER_MAX_MINUTES
+    _attr_native_step = 1
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+    _attr_native_value = RELAY_TIMER_DEFAULT_MINUTES
+
+    def __init__(self, device: WaviotDeviceInfo) -> None:
+        self._attr_unique_id = f"{device.modem_id}_{RELAY_TIMER_NUMBER_KEY}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, device.modem_id)},
+            name=device.title,
+            manufacturer="Waviot",
+            model=device.kind,
+        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_number_data()
+        if last is not None and last.native_value is not None:
+            self._attr_native_value = last.native_value
+
+    async def async_set_native_value(self, value: float) -> None:
+        self._attr_native_value = value
         self.async_write_ha_state()

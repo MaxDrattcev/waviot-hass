@@ -3,8 +3,8 @@
 Первым сообщением шлём свой WAVIOT_JWT, в ответ приходит "Authorized to <unix_exp>".
 Дальше сервер сам определяет по токену аккаунты пользователя и присылает только то, что
 нужно интеграции (протечка, реле, зарядка), готовыми JSON-кадрами. Свежий токен
-отправляем в том же соединении до истечения старого, переподключаться ради этого
-не нужно.
+отправляем в том же соединении к моменту, который объявил сервер (срок сессии задаёт
+сервер, а не токен, обычно час), переподключаться ради этого не нужно.
 
 Без кэша и без ACK: пока соединения не было, события просто не приходят —
 обычный поллинг координаторов (see coordinator.py) остаётся источником истины,
@@ -17,6 +17,7 @@ import base64
 import contextlib
 import json
 import logging
+import random
 import time
 from typing import Any
 
@@ -37,10 +38,14 @@ _LOGGER = logging.getLogger(__name__)
 RECONNECT_DELAY_MIN = 5  # секунд между попытками переподключения
 RECONNECT_DELAY_MAX = 300  # потолок бэкоффа — не долбить сервер время простоя
 _WARN_AFTER_CONSECUTIVE_FAILURES = 5  # после стольких подряд — поднять до warning
+# Разброс паузы: после перезапуска сервера все клиенты иначе вернулись бы одновременно.
+_RECONNECT_JITTER = 0.2
 
 _EVENTS_WS_URL = "wss://waviot-home.ru/ws/ha"
 _AUTHORIZED_PREFIX = "Authorized to "
-_UNAUTHORIZED = "Unauthorized"
+_UNAUTHORIZED = "Unauthorized"  # токен не принят: при следующем подключении берём свежий
+_UNAVAILABLE = "Unavailable"  # временный сбой сервера: токен тут ни при чём
+_KIND_RESYNC = "resync"  # служебный кадр: события за обрыв связи сервера с брокером потеряны
 
 # ping/pong на уровне WebSocket: aiohttp сам закрывает соединение, если pong не пришёл,
 # независимо от того, шлют ли приборы реальные данные (у разных приборов интервал между
@@ -49,9 +54,15 @@ _WS_HEARTBEAT_SECONDS = 30
 # Таймаут на подключение и авторизацию целиком: без него зависшее соединение
 # вешает весь _run() намертво, в обход любого бэкоффа.
 _CONNECT_TIMEOUT_SECONDS = 30
-# За сколько до истечения токена отправлять свежий; не чаще, чем раз в столько секунд.
+# За сколько до конца объявленного сервером срока сессии отправлять свежий токен.
 _REAUTH_MARGIN_SECONDS = 60
-_MIN_REAUTH_INTERVAL_SECONDS = 30
+# Время события дальше этого от часов HA вперёд считаем недостоверным (сбой часов прибора):
+# такое событие не должно «заморозить» защиту от устаревших событий.
+_MAX_EVENT_FUTURE_SECONDS = 600
+# Срок сессии приходит как абсолютное время сервера, а сравниваем мы его с часами HA. Если
+# часы хоста спешат, срок выглядел бы уже прошедшим, и токен отправлялся бы (и обновлялся
+# в облаке) непрерывно: нижняя граница не даёт неверным часам превратиться в такой спам.
+_MIN_REAUTH_INTERVAL_SECONDS = 300
 # Если у имеющегося токена осталось меньше — обновляем его перед отправкой.
 _MIN_TOKEN_LIFETIME_SECONDS = 90
 
@@ -74,6 +85,10 @@ _CLOSED_TYPES = (
 
 class _Unauthorized(Exception):
     """Сервер не принял токен."""
+
+
+class _Unavailable(Exception):
+    """Сервер временно не может обслужить подключение."""
 
 
 def _jwt_expires_at(jwt: str) -> float | None:
@@ -127,6 +142,14 @@ class WaviotEventsClient:
         self._consecutive_failures = 0
         # сервер не принял токен: при следующем подключении берём свежий, а не текущий
         self._refresh_next = False
+        # события за время, пока соединения нет, не повторяются: после подключения
+        # просим координаторы обновиться сразу, а не ждать очередного опроса
+        self._missed_events = False
+        # Время последнего применённого события по (kind, modem_id[, obis]). Приборы присылают
+        # журнал пачкой с задержкой, и старое событие приходит после более нового (живой
+        # случай: 519 от 08:48:16 пришло после timer0_action от 08:48:46 и вернуло реле
+        # во «включено»). Событие старше уже применённого отбрасываем.
+        self._last_event_ts: dict[tuple[str, str, str], int] = {}
 
     def async_start(self) -> None:
         self._stopped = False
@@ -155,10 +178,7 @@ class WaviotEventsClient:
             else:
                 self._consecutive_failures += 1
 
-            delay = min(
-                RECONNECT_DELAY_MIN * (2 ** min(self._consecutive_failures, 6)),
-                RECONNECT_DELAY_MAX,
-            )
+            delay = self._reconnect_delay()
             if self._consecutive_failures == _WARN_AFTER_CONSECUTIVE_FAILURES:
                 _LOGGER.warning(
                     "events: не удаётся подключиться уже %d попыток подряд — "
@@ -166,6 +186,13 @@ class WaviotEventsClient:
                     self._consecutive_failures,
                 )
             await asyncio.sleep(delay)
+
+    def _reconnect_delay(self) -> float:
+        base = min(
+            RECONNECT_DELAY_MIN * (2 ** min(self._consecutive_failures, 6)),
+            RECONNECT_DELAY_MAX,
+        )
+        return base * random.uniform(1 - _RECONNECT_JITTER, 1 + _RECONNECT_JITTER)
 
     async def _connect_once(self) -> bool:
         """Возвращает True, если соединение было успешно установлено и токен принят —
@@ -188,6 +215,8 @@ class WaviotEventsClient:
             _LOGGER.debug("events: подключён")
             connected = True
             phase = "listen"
+            if self._missed_events:
+                await self._catch_up()
             await self._listen(ws, expires_at)
         except asyncio.CancelledError:
             raise
@@ -201,10 +230,15 @@ class WaviotEventsClient:
         except _Unauthorized:
             _LOGGER.debug("events: сервер не принял токен, переподключаюсь со свежим")
             return connected
+        except _Unavailable:
+            _LOGGER.debug("events: сервер временно недоступен, переподключаюсь позже")
+            return connected
         except Exception as err:  # noqa: BLE001 — обрыв сети не должен ронять интеграцию
             _LOGGER.debug("events: соединение прервано: %s", err)
             return connected
         finally:
+            # с этого момента события не принимаются, пока не подключимся снова
+            self._missed_events = True
             if ws is not None and not ws.closed:
                 await ws.close()
         return connected
@@ -225,6 +259,8 @@ class WaviotEventsClient:
         reply = await _receive_text(ws)
         if reply.startswith(_AUTHORIZED_PREFIX):
             return _parse_expiry(reply)
+        if reply == _UNAVAILABLE:
+            raise _Unavailable(reply)
         # после Unauthorized сервер закрывает соединение, повторить на нём нельзя
         self._refresh_next = True
         raise _Unauthorized(reply)
@@ -246,8 +282,10 @@ class WaviotEventsClient:
                 elif msg.data == _UNAUTHORIZED:
                     self._refresh_next = True
                     return
-                else:
-                    self._handle_frame(msg.data)
+                elif msg.data == _UNAVAILABLE:
+                    return
+                elif self._handle_frame(msg.data):
+                    await self._catch_up()
             elif msg.type in _CLOSED_TYPES:
                 return
 
@@ -261,16 +299,36 @@ class WaviotEventsClient:
         await ws.send_str(jwt)
         return expires_at if expires_at is not None else time.time() + 300
 
-    def _handle_frame(self, text: str) -> None:
+    async def _catch_up(self) -> None:
+        """Обновить координаторы сразу после (пере)подключения: то, что случилось, пока
+        соединения не было, событиями уже не придёт."""
+        self._missed_events = False
+        # порядок событий до обрыва больше ничего не говорит о порядке после него
+        self._last_event_ts.clear()
+        for coordinator in (
+            self._main_coordinator,
+            self._leak_coordinator,
+            self._charging_coordinator,
+        ):
+            if coordinator is not None:
+                await coordinator.async_request_refresh()
+
+    def _handle_frame(self, text: str) -> bool:
+        """Разбирает кадр сервера. True — сервер сообщил, что события потеряны (resync):
+        соединение с брокером у него обрывалось, а нашего WebSocket это не затронуло."""
         try:
             payload = json.loads(text)
         except ValueError:
             _LOGGER.debug("events: кадр не JSON")
-            return
+            return False
         if not isinstance(payload, dict):
-            return
+            return False
+        if payload.get("kind") == _KIND_RESYNC:
+            _LOGGER.debug("events: сервер сообщил о потере событий, обновляю состояние")
+            return True
         _LOGGER.debug("events: получено %s", payload)
         self._handle_event(payload)
+        return False
 
     def _handle_event(self, payload: dict[str, Any]) -> None:
         modem_id = payload.get("modem_id")
@@ -282,7 +340,28 @@ class WaviotEventsClient:
         if apply is None:
             _LOGGER.debug("events: неизвестный kind=%s payload=%s", kind, payload)
             return
+        if self._is_stale(kind, modem_id, payload):
+            _LOGGER.debug("events: устаревшее событие отброшено %s", payload)
+            return
         apply(self, modem_id, payload)
+
+    def _is_stale(self, kind: str, modem_id: str, payload: dict[str, Any]) -> bool:
+        """True, если уже применено событие того же прибора и поля с более поздним временем.
+
+        Равное время не считается устаревшим: два события в одну секунду идут в порядке прихода.
+        Без времени в кадре событие применяется всегда."""
+        timestamp = payload.get("timestamp")
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+            return False
+        if timestamp > time.time() + _MAX_EVENT_FUTURE_SECONDS:
+            # недостоверное время (часы прибора ушли вперёд): применяем, но не запоминаем
+            return False
+        key = (kind, str(modem_id), payload.get("obis_code") if kind == "charger_power" else "")
+        last = self._last_event_ts.get(key)
+        if last is not None and timestamp < last:
+            return True
+        self._last_event_ts[key] = int(timestamp)
+        return False
 
     def _apply_leak(self, modem_id: str, payload: dict[str, Any]) -> None:
         if self._leak_coordinator is None:

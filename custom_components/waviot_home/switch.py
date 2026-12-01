@@ -261,13 +261,21 @@ class ChargerSwitchSpec:
     as_int: bool
 
 
-# Только настройки, которые есть в мобильном приложении. Имена подобраны так, чтобы по
+# Имена подобраны так, чтобы по
 # алфавиту (так HA сортирует сущности на странице устройства) переключатель шёл первым,
-# а число/время той же группы — сразу за ним: «…: включено» < «…: время/начало».
+# а число/время той же группы — сразу за ним: «Балансировка» < «Балансировка: лимит».
 WBOX_CONFIG_SWITCHES: tuple[ChargerSwitchSpec, ...] = (
     ChargerSwitchSpec(
-        key="balance_enabled", name="Балансировка: включена",
+        key="balance_enabled", name="Балансировка",
         cmd=CHARGER_SETTINGS_CMD, field="balance_enabled", as_int=True,
+    ),
+    ChargerSwitchSpec(
+        key="charge_time_limit_enabled", name="Лимит зарядки по времени: включён",
+        cmd=CHARGER_SETTINGS_CMD, field="charge_time_limit_enabled", as_int=True,
+    ),
+    ChargerSwitchSpec(
+        key="charge_power_limit_enabled", name="Лимит зарядки по мощности: включён",
+        cmd=CHARGER_SETTINGS_CMD, field="charge_power_limit_enabled", as_int=True,
     ),
     ChargerSwitchSpec(
         key="use_two_tariff_enabled", name="Тарифы: два тарифа",
@@ -356,12 +364,11 @@ class WaviotPowersharingSwitch(_WaviotSwitchBase):
         device: WaviotDeviceInfo,
     ) -> None:
         super().__init__(
-            coordinator, client, account, device, "powersharing_enabled", "Балансировка: включена"
+            coordinator, client, account, device, "powersharing_enabled", "Балансировка"
         )
         self._pending = PendingValue()
         self._attr_has_entity_name = True
         self._attr_entity_category = EntityCategory.CONFIG
-        self._attr_entity_registry_enabled_default = False
 
     @property
     def available(self) -> bool:
@@ -383,8 +390,9 @@ class WaviotPowersharingSwitch(_WaviotSwitchBase):
         p_max = status.get("powersharing_max")
         if p_max is None:
             raise HomeAssistantError(
-                "Текущий лимит балансировки неизвестен: сначала задайте его (число "
-                "«Балансировка: лимит») или откройте настройки счётчика в приложении"
+                "Лимит балансировки ещё не прочитан с прибора: запрос отправлен, прибор отвечает "
+                "по радио за несколько минут. Если значение не появится, повтор будет через час; "
+                "возможно, этот счётчик не поддерживает настройку"
             )
         try:
             await self._account.async_call(

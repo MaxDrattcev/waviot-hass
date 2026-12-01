@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from .const import (
@@ -182,6 +183,52 @@ def parse_charge_history(records: Any) -> list[dict[str, float]]:
     return sorted(sessions, key=lambda session: session["end"])
 
 
+# Журнал событий Фобоса: type=2 — реле, event 6 — выключено, 7 — включено (это же коды
+# 518/519 = type*256 + event, которые отдаёт поток мгновенных событий).
+_RELAY_EVENT_TYPE = 2
+_RELAY_EVENT_OFF = 6
+_RELAY_EVENT_ON = 7
+
+
+def parse_relay_state(records: Any) -> tuple[bool, float] | None:
+    """Последнее событие реле в журнале: (включено, время события) или None, если событий нет.
+
+    Значение 0.0.96.3.10.255_2 из батч-статуса этим не заменить: прибор давно не обновляет
+    его (у проверенного Фобоса оно застыло в августе и всегда «включено»), а журнал живой.
+    """
+    newest: tuple[bool, float] | None = None
+    for record in records if isinstance(records, list) else []:
+        data = record.get("data") if isinstance(record, dict) else None
+        for item in data.values() if isinstance(data, dict) else []:
+            if not isinstance(item, dict) or item.get("type") != _RELAY_EVENT_TYPE:
+                continue
+            event = item.get("event")
+            timestamp = item.get("timestamp")
+            if event not in (_RELAY_EVENT_OFF, _RELAY_EVENT_ON) or not isinstance(timestamp, (int, float)):
+                continue
+            if newest is None or timestamp > newest[1]:
+                newest = (event == _RELAY_EVENT_ON, timestamp)
+    return newest
+
+
+# timer0_action — команда реле из облака: 2 включить, 1 выключить (как у потока событий).
+_RELAY_COMMAND_ON = 2
+_RELAY_COMMAND_OFF = 1
+
+
+def parse_relay_command(records: Any) -> tuple[bool, float] | None:
+    """Последняя команда реле из EAV timer0_action: (включено, время) или None."""
+    if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+        return None
+    value = records[0].get("value")
+    timestamp = records[0].get("timestamp")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value not in (_RELAY_COMMAND_ON, _RELAY_COMMAND_OFF) or not isinstance(timestamp, (int, float)):
+        return None
+    return value == _RELAY_COMMAND_ON, timestamp
+
+
 def _get_common(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     if not raw:
         return None
@@ -219,6 +266,37 @@ def _is_charger_offline(common: dict[str, Any] | None) -> bool:
         else CHARGER_ONLINE_SECONDS_DEFAULT
     )
     return age >= threshold
+
+
+def _to_datetime(timestamp: float | None) -> datetime | None:
+    """unix-время (секунды) -> datetime; None для нуля, отрицательных и вне допустимого диапазона
+    (например, значение в миллисекундах): один плохой прибор не должен ронять опрос остальных."""
+    if not timestamp or timestamp <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_link_info(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Диагностика связи из `common`: rssi, snr и время последней связи.
+
+    Берётся и у офлайн-приборов (именно для них «последняя связь» нужнее всего), поэтому
+    живёт отдельно от parse_device_status. Нет `common` — None.
+    """
+    common = _get_common(raw)
+    if common is None:
+        return None
+    rssi = _get_optional_float(common.get("rssi"))
+    saved = _get_optional_float(common.get("time_saved"))
+    return {
+        # У зарядной станции rssi == 50 — служебный признак, а не уровень сигнала (RSSI в дБм
+        # всегда отрицательный), поэтому положительные значения считаем неизвестными.
+        "rssi": rssi if rssi is not None and rssi <= 0 else None,
+        "snr": _get_optional_float(common.get("snr")),
+        "last_seen": _to_datetime(saved),
+    }
 
 
 def parse_device_status(kind: str, raw: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -273,10 +351,9 @@ def parse_device_status(kind: str, raw: dict[str, Any] | None) -> dict[str, Any]
     if kind == HW_TYPE_GEFEST:
         if _is_offline(common):
             return None
-        return {
-            "meter": _get_float(raw.get("full_1")) / 1000,
-            "voltage": _get_heartbeat_voltage(raw),
-        }
+        # Гефест — теплосчётчик (Гкал). Показание берётся из EAV `value` (как у Betar,
+        # координатор заполняет); `full_1` из настроек не используем: масштаб не подтверждён.
+        return {"meter": None, "voltage": _get_heartbeat_voltage(raw)}
 
     if kind == HW_TYPE_BETAR:
         if _is_offline(common):
@@ -335,6 +412,16 @@ def parse_device_status(kind: str, raw: dict[str, Any] | None) -> dict[str, Any]
             "balance_enabled": _get_optional_bool(settings.get("balance_enabled")),
             # Максимум балансировки приложение использует как границу слайдера мощности
             "max_balancing_power": _to_kilo(settings.get("max_balancing_power")),
+            # Лимиты зарядки: время в минутах, мощность Вт -> кВт, предел температуры корпуса °C
+            "charge_time_limit_enabled": _get_optional_bool(
+                settings.get("charge_time_limit_enabled")
+            ),
+            "max_charge_time": _get_optional_float(settings.get("max_charge_time")),
+            "charge_power_limit_enabled": _get_optional_bool(
+                settings.get("charge_power_limit_enabled")
+            ),
+            "max_charge_power": _to_kilo(settings.get("max_charge_power")),
+            "case_temp_limit": _get_optional_float(settings.get("case_temp_limit")),
             "use_two_tariff_enabled": _get_optional_bool(settings.get("use_two_tariff_enabled")),
             "hour_start_day_tariff": _get_optional_float(settings.get("hour_start_day_tariff")),
             "hour_start_night_tariff": _get_optional_float(

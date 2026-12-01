@@ -108,7 +108,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WaviotConfigEntry) -> bo
     # events_client запускаем только после успешной настройки платформ: если
     # async_forward_entry_setups упадёт, async_setup_entry целиком считается
     # неудачным и async_unload_entry не вызывается — запущенный раньше клиент
-    # и его AMQP-соединение останутся висеть до перезапуска HA.
+    # и его WebSocket-соединение останутся висеть до перезапуска HA.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     events_client.async_start()
     return True

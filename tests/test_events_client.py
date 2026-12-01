@@ -12,9 +12,12 @@ import pytest
 
 from custom_components.waviot_home.const import EVSE_STATE_CHARGING
 from custom_components.waviot_home.events_client import (
+    RECONNECT_DELAY_MAX,
+    RECONNECT_DELAY_MIN,
     WaviotEventsClient,
     _jwt_expires_at,
     _Unauthorized,
+    _Unavailable,
 )
 
 TEXT = aiohttp.WSMsgType.TEXT
@@ -41,6 +44,7 @@ class FakeWS:
     def __init__(self, incoming: list) -> None:
         self._incoming = list(incoming)
         self.sent: list[str] = []
+        self.timeouts: list[float | None] = []  # с какими таймаутами клиент ждал сообщения
         self.closed = False
 
     async def send_str(self, data: str) -> None:
@@ -48,6 +52,7 @@ class FakeWS:
 
     async def receive(self, timeout: float | None = None):
         assert self._incoming, "сценарий исчерпан: клиент ждёт сообщение, которого нет"
+        self.timeouts.append(timeout)
         item = self._incoming.pop(0)
         if isinstance(item, BaseException):
             raise item
@@ -59,11 +64,35 @@ class FakeWS:
 
 def make_client(jwt: str, refreshed_jwt: str | None = None):
     account = SimpleNamespace(jwt=jwt, async_refresh=AsyncMock(return_value=refreshed_jwt))
-    main = SimpleNamespace(data={}, async_set_updated_data=MagicMock())
-    leak = SimpleNamespace(data={}, async_set_updated_data=MagicMock())
-    charging = SimpleNamespace(data={}, async_set_updated_data=MagicMock())
+    def coordinator():
+        return SimpleNamespace(
+            data={}, async_set_updated_data=MagicMock(), async_request_refresh=AsyncMock()
+        )
+
+    main, leak, charging = coordinator(), coordinator(), coordinator()
     client = WaviotEventsClient(MagicMock(), account, main, leak, charging)
     return client, account, main, leak, charging
+
+
+def patch_session(monkeypatch, *outcomes):
+    """Подменяет сессию HA: каждый ws_connect() отдаёт следующий FakeWS или бросает исключение."""
+    queue = list(outcomes)
+
+    async def ws_connect(url, heartbeat=None):
+        item = queue.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    session = SimpleNamespace(ws_connect=ws_connect)
+    monkeypatch.setattr(
+        "custom_components.waviot_home.events_client.async_get_clientsession",
+        lambda hass: session,
+    )
+
+
+def good_ws() -> FakeWS:
+    return FakeWS([text("Authorized to 99999999999"), SimpleNamespace(type=CLOSED, data=None)])
 
 
 def test_jwt_expires_at_reads_exp_from_standard_base64():
@@ -152,6 +181,26 @@ async def test_listen_sends_fresh_token_when_receive_times_out():
     account.async_refresh.assert_awaited_once()
 
 
+async def test_reauth_is_scheduled_by_the_servers_announced_expiry():
+    client, *_ = make_client(make_jwt(time.time() + 600))
+    ws = FakeWS([SimpleNamespace(type=CLOSED, data=None)])
+
+    await client._listen(ws, time.time() + 3600)
+
+    # за минуту до объявленного часа
+    assert 3400 < ws.timeouts[0] <= 3540
+
+
+async def test_wrong_host_clock_cannot_turn_reauth_into_a_tight_loop():
+    client, *_ = make_client(make_jwt(time.time() + 600))
+    ws = FakeWS([SimpleNamespace(type=CLOSED, data=None)])
+
+    # часы хоста спешат: объявленный сервером срок для них давно в прошлом
+    await client._listen(ws, time.time() - 7200)
+
+    assert ws.timeouts[0] >= 300
+
+
 async def test_listen_does_not_refresh_token_that_is_still_fresh():
     current = make_jwt(time.time() + 600)
     client, account, *_ = make_client(current)
@@ -169,6 +218,111 @@ async def test_listen_returns_on_unauthorized_and_asks_for_fresh_token_next_time
     await client._listen(FakeWS([text("Unauthorized")]), time.time() + 600)
 
     assert client._refresh_next is True
+
+
+async def test_unavailable_reply_does_not_force_token_refresh():
+    client, account, *_ = make_client(make_jwt(time.time() + 600))
+
+    with pytest.raises(_Unavailable):
+        await client._authorize(FakeWS([text("Unavailable")]))
+
+    assert client._refresh_next is False
+    account.async_refresh.assert_not_awaited()
+
+
+async def test_listen_returns_on_unavailable_without_marking_refresh():
+    client, *_ = make_client(make_jwt(time.time() + 600))
+
+    await client._listen(FakeWS([text("Unavailable")]), time.time() + 600)
+
+    assert client._refresh_next is False
+
+
+async def test_unavailable_at_connect_counts_as_failure_and_keeps_token(monkeypatch):
+    client, account, *_ = make_client(make_jwt(time.time() + 600))
+    patch_session(monkeypatch, FakeWS([text("Unavailable")]))
+
+    assert await client._connect_once() is False
+
+    account.async_refresh.assert_not_awaited()
+
+
+def test_reconnect_delay_is_jittered_within_bounds():
+    client, *_ = make_client("x")
+
+    first = [client._reconnect_delay() for _ in range(200)]
+    client._consecutive_failures = 50
+    capped = [client._reconnect_delay() for _ in range(200)]
+
+    assert all(RECONNECT_DELAY_MIN * 0.8 <= d <= RECONNECT_DELAY_MIN * 1.2 for d in first)
+    assert all(RECONNECT_DELAY_MAX * 0.8 <= d <= RECONNECT_DELAY_MAX * 1.2 for d in capped)
+    # без разброса клиенты возвращались бы синхронно, в том числе на потолке паузы
+    assert len(set(first)) > 1 and len(set(capped)) > 1
+
+
+async def test_first_connection_does_not_request_catch_up(monkeypatch):
+    client, _, main, leak, charging = make_client(make_jwt(time.time() + 600))
+    patch_session(monkeypatch, good_ws())
+
+    assert await client._connect_once() is True
+
+    for coordinator in (main, leak, charging):
+        coordinator.async_request_refresh.assert_not_awaited()
+
+
+async def test_connection_after_failed_attempt_requests_catch_up(monkeypatch):
+    client, _, main, leak, charging = make_client(make_jwt(time.time() + 600))
+    patch_session(monkeypatch, OSError("нет сети"), good_ws())
+
+    assert await client._connect_once() is False
+    assert await client._connect_once() is True
+
+    for coordinator in (main, leak, charging):
+        coordinator.async_request_refresh.assert_awaited_once()
+
+
+async def test_connection_after_dropped_connection_requests_catch_up(monkeypatch):
+    client, _, main, leak, charging = make_client(make_jwt(time.time() + 600))
+    patch_session(monkeypatch, good_ws(), good_ws())
+
+    await client._connect_once()  # первое подключение, потом обрыв
+    await client._connect_once()
+
+    for coordinator in (main, leak, charging):
+        coordinator.async_request_refresh.assert_awaited_once()
+
+
+async def test_catch_up_skips_missing_coordinators(monkeypatch):
+    account = SimpleNamespace(jwt=make_jwt(time.time() + 600), async_refresh=AsyncMock())
+    main = SimpleNamespace(data={}, async_set_updated_data=MagicMock(), async_request_refresh=AsyncMock())
+    client = WaviotEventsClient(MagicMock(), account, main, None, None)
+    patch_session(monkeypatch, OSError("нет сети"), good_ws())
+
+    await client._connect_once()
+    await client._connect_once()
+
+    main.async_request_refresh.assert_awaited_once()
+
+
+async def test_resync_frame_triggers_catch_up_and_is_not_applied_as_device_event():
+    client, _, main, leak, charging = make_client(make_jwt(time.time() + 600))
+    ws = FakeWS(
+        [frame(kind="resync", modem_id="", timestamp=1), SimpleNamespace(type=CLOSED, data=None)]
+    )
+
+    await client._listen(ws, time.time() + 600)
+
+    for coordinator in (main, leak, charging):
+        coordinator.async_request_refresh.assert_awaited_once()
+        coordinator.async_set_updated_data.assert_not_called()
+
+
+def test_handle_frame_reports_resync_only_for_resync_frames():
+    client, *_ = make_client("x")
+
+    assert client._handle_frame(json.dumps({"kind": "resync"})) is True
+    assert client._handle_frame(json.dumps({"kind": "leak", "modem_id": "1", "bool": True})) is False
+    assert client._handle_frame("не json") is False
 
 
 def test_handle_frame_ignores_garbage():
@@ -201,3 +355,65 @@ def test_charger_relay_sets_on_flag():
     client._handle_frame(json.dumps({"kind": "charger_relay", "modem_id": "5", "bool": True}))
 
     charging.async_set_updated_data.assert_called_once_with({"5": {"on": True}})
+
+
+def test_stale_relay_event_does_not_override_newer_one():
+    # реальный порядок из живой проверки: команда «выключить» (08:48:46) пришла раньше
+    # журнала, в котором «включено» стоит временем 08:48:16
+    client, _, main, _, _ = make_client("x")
+
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": 1796114926, "obis_code": "timer0_action", "bool": False}))
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": 1796114896, "event_code": 519, "bool": True}))
+
+    main.async_set_updated_data.assert_called_once_with({"5": {"on": False}})
+
+
+def test_event_with_equal_timestamp_is_applied_in_arrival_order():
+    client, _, main, _, _ = make_client("x")
+
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": 100, "bool": True}))
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": 100, "bool": False}))
+
+    assert main.async_set_updated_data.call_count == 2
+
+
+def test_stale_check_is_per_modem_and_per_kind():
+    client, _, main, leak, _ = make_client("x")
+
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": 200, "bool": True}))
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "6", "timestamp": 100, "bool": True}))
+    client._handle_frame(json.dumps({"kind": "leak", "modem_id": "5", "timestamp": 100, "bool": True}))
+
+    assert main.async_set_updated_data.call_count == 2
+    assert leak.async_set_updated_data.call_count == 1
+
+
+def test_event_without_timestamp_is_always_applied():
+    client, _, main, _, _ = make_client("x")
+
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": 200, "bool": True}))
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "bool": False}))
+
+    assert main.async_set_updated_data.call_count == 2
+
+
+def test_event_with_far_future_timestamp_does_not_freeze_later_events():
+    # часы прибора ушли вперёд: такое событие применяем, но не запоминаем как «последнее»
+    client, _, main, _, _ = make_client("x")
+    future = int(time.time()) + 86400
+
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": future, "bool": True}))
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": int(time.time()), "bool": False}))
+
+    assert main.async_set_updated_data.call_count == 2
+
+
+async def test_catch_up_forgets_event_order_from_before_the_gap():
+    client, _, main, _, _ = make_client("x")
+    now = int(time.time())
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": now, "bool": True}))
+
+    await client._catch_up()
+    client._handle_frame(json.dumps({"kind": "relay", "modem_id": "5", "timestamp": now - 60, "bool": False}))
+
+    assert main.async_set_updated_data.call_count == 2
